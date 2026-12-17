@@ -17,9 +17,12 @@ import numpy as np
 import tensorflow as tf
 import webrtcvad
 
-from tensorflow.lite.experimental.microfrontend.python.ops import (
-    audio_microfrontend_op as frontend_op,
-)
+try:
+    from tensorflow.lite.experimental.microfrontend.python.ops import (
+        audio_microfrontend_op as frontend_op,
+    )
+except ImportError:
+    frontend_op = None
 from scipy.io import wavfile
 
 from pymicro_features import MicroFrontend
@@ -62,6 +65,12 @@ def generate_features_for_clip(
                 features.append(frontend_result.features)
 
         return np.array(features).astype(np.float32)
+
+    if frontend_op is None:
+        raise ImportError(
+            "tensorflow.lite.experimental.microfrontend is unavailable in this "
+            "TensorFlow build; pass use_c=True (default) to use pymicro-features."
+        )
 
     with tf.device("/cpu:0"):
         # The default settings match the TFLM preprocessor settings.

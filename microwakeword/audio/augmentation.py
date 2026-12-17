@@ -220,8 +220,10 @@ class Augmentation:
         Returns:
             numpy.ndarray: The augmented audio of fixed duration.
         """
+        input_audio = np.asarray(input_audio, dtype=np.float32)
         input_audio = self.add_jitter(input_audio)
         input_audio = self.create_fixed_size_clip(input_audio)
+        input_audio = np.asarray(input_audio, dtype=np.float32)
 
         with warnings.catch_warnings():
             warnings.simplefilter(

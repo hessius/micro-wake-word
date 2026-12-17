@@ -1,5 +1,9 @@
 ![microWakeWord logo](etc/logo.png)
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/hessius/micro-wake-word/blob/main/notebooks/basic_training_notebook.ipynb)
+
+> **Colab 2026 (Python 3.13 / TF 2.21) + Swedish (`sv_SE`) ESPHome Fork:** Click **Open in Colab** above to train a quantized streaming microWakeWord v2 model on the latest Google Colab runtime (no Python 3.10 or pinned runtime needed). Pre-configured for Swedish **"Barbro"** (`hej barbro`, `snälla barbro`, `ursäkta barbro`, `hallå barbro`, `okej barbro`) using 4 Swedish voices (`piper-tts` `nst`/`alma`/`lisa` + `facebook/mms-tts-swe`), Swedish IPA adversarial hard negatives (`espeak-ng`), ESC-50 + FMA + MIT RIRs, a 3-stage 35k-step MixedNet schedule with SpecAugment, per-phrase int8 recall reporting, and automatic ESPHome v2 manifest JSON export (`<MODEL_NAME>.tflite` + `<MODEL_NAME>.json`).
+
 microWakeWord is an open-source wakeword library for detecting custom wake words on low power devices. It produces models that are suitable for using [TensorFlow Lite for Microcontrollers](https://www.tensorflow.org/lite/microcontrollers). The models are suitable for real-world usage with low false accept and false reject rates.
 
 [![A library from the Open Home Foundation](https://www.openhomefoundation.org/badges/ohf-library.png)](https://www.openhomefoundation.org/)
