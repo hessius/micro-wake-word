@@ -590,8 +590,9 @@ class FeatureHandler(object):
 
         indices = np.arange(labels.shape[0])
 
-        if mode == "testing" or "validation":
+        if mode in ("testing", "validation"):
             # Randomize the order of the data, weights, and labels
             np.random.shuffle(indices)
+            return data[indices], labels[indices], weights[indices]
 
-        return data[indices], labels[indices], weights[indices]
+        return data, labels, weights

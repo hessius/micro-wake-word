@@ -17,6 +17,8 @@
 import os
 import platform
 import contextlib
+import queue
+import threading
 
 from absl import logging
 
@@ -38,21 +40,52 @@ def swap_attribute(obj, attr, temp_value):
         setattr(obj, attr, original_value)
 
 
+def _iter_mode_batches(
+    data_processor, mode, features_length, truncation_strategy, batch_size=256
+):
+    """Yield (x_batch, y_batch) float32 numpy batches lazily without loading the full split into RAM."""
+    batch_x = []
+    batch_y = []
+    for provider in data_processor.feature_providers:
+        if provider.get_mode_size(mode) == 0:
+            continue
+        gen = provider.get_feature_generator(mode, features_length, truncation_strategy)
+        label = float(provider.label)
+        for spec in gen:
+            batch_x.append(spec)
+            batch_y.append(label)
+            if len(batch_x) >= batch_size:
+                yield (
+                    np.asarray(batch_x, dtype=np.float32),
+                    np.asarray(batch_y, dtype=np.float32).reshape(-1, 1),
+                )
+                batch_x = []
+                batch_y = []
+    if batch_x:
+        yield (
+            np.asarray(batch_x, dtype=np.float32),
+            np.asarray(batch_y, dtype=np.float32).reshape(-1, 1),
+        )
+
+
 def validate_nonstreaming(config, data_processor, model, test_set):
-    testing_fingerprints, testing_ground_truth, _ = data_processor.get_data(
-        test_set,
-        batch_size=config["batch_size"],
-        features_length=config["spectrogram_length"],
-        truncation_strategy="truncate_start",
+    feat_len = config["spectrogram_length"]
+    output_sig = (
+        tf.TensorSpec(shape=(None, feat_len, 40), dtype=tf.float32),
+        tf.TensorSpec(shape=(None, 1), dtype=tf.float32),
     )
-    testing_ground_truth = testing_ground_truth.reshape(-1, 1)
 
     model.reset_metrics()
 
+    val_ds = tf.data.Dataset.from_generator(
+        lambda: _iter_mode_batches(
+            data_processor, test_set, feat_len, "truncate_start", batch_size=256
+        ),
+        output_signature=output_sig,
+    ).prefetch(2)
+
     result = model.evaluate(
-        testing_fingerprints,
-        testing_ground_truth,
-        batch_size=1024,
+        val_ds,
         return_dict=True,
         verbose=0,
     )
@@ -64,39 +97,33 @@ def validate_nonstreaming(config, data_processor, model, test_set):
 
     metrics["auc"] = result["auc"]
     metrics["loss"] = result["loss"]
-    metrics["recall_at_no_faph"] = 0
-    metrics["cutoff_for_no_faph"] = 0
+    metrics["recall_at_no_faph"] = 0.0
+    metrics["cutoff_for_no_faph"] = 1.0
     metrics["ambient_false_positives"] = 0
-    metrics["ambient_false_positives_per_hour"] = 0
-    metrics["average_viable_recall"] = 0
+    metrics["ambient_false_positives_per_hour"] = 0.0
+    metrics["average_viable_recall"] = 0.0
 
     test_set_fp = np.asarray(result["fp"])
 
-    if data_processor.get_mode_size("validation_ambient") > 0:
-        (
-            ambient_testing_fingerprints,
-            ambient_testing_ground_truth,
-            _,
-        ) = data_processor.get_data(
-            test_set + "_ambient",
-            batch_size=config["batch_size"],
-            features_length=config["spectrogram_length"],
-            truncation_strategy="split",
-        )
-        ambient_testing_ground_truth = ambient_testing_ground_truth.reshape(-1, 1)
+    ambient_mode = test_set + "_ambient"
+    if data_processor.get_mode_size(ambient_mode) > 0:
+        ambient_ds = tf.data.Dataset.from_generator(
+            lambda: _iter_mode_batches(
+                data_processor, ambient_mode, feat_len, "split", batch_size=512
+            ),
+            output_signature=output_sig,
+        ).prefetch(2)
 
         # XXX: tf no longer provides a way to evaluate a model without updating metrics
         with swap_attribute(model, "reset_metrics", lambda: None):
             ambient_predictions = model.evaluate(
-                ambient_testing_fingerprints,
-                ambient_testing_ground_truth,
-                batch_size=1024,
+                ambient_ds,
                 return_dict=True,
                 verbose=0,
             )
 
         duration_of_ambient_set = (
-            data_processor.get_mode_duration("validation_ambient") / 3600.0
+            data_processor.get_mode_duration(ambient_mode) / 3600.0
         )
 
         # Other than the false positive rate, all other metrics are accumulated across
@@ -108,12 +135,12 @@ def validate_nonstreaming(config, data_processor, model, test_set):
         metrics["auc"] = ambient_predictions["auc"]
         metrics["loss"] = ambient_predictions["loss"]
 
-        recall_at_cutoffs = (
-            all_true_positives / (all_true_positives + all_false_negatives)
-        )
-        faph_at_cutoffs = ambient_false_positives / duration_of_ambient_set
+        denom = np.maximum(all_true_positives + all_false_negatives, 1e-9)
+        recall_at_cutoffs = all_true_positives / denom
+        faph_at_cutoffs = ambient_false_positives / max(duration_of_ambient_set, 1e-9)
 
         target_faph_cutoff_probability = 1.0
+        recall_at_no_faph = 0.0
         for index, cutoff in enumerate(np.linspace(0.0, 1.0, 101)):
             if faph_at_cutoffs[index] == 0:
                 target_faph_cutoff_probability = cutoff
@@ -122,10 +149,11 @@ def validate_nonstreaming(config, data_processor, model, test_set):
 
         if faph_at_cutoffs[0] > 2:
             # Use linear interpolation to estimate recall at 2 faph
-
-            # Increase index until we find a faph less than 2
             index_of_first_viable = 1
-            while faph_at_cutoffs[index_of_first_viable] > 2:
+            while (
+                index_of_first_viable < len(faph_at_cutoffs) - 1
+                and faph_at_cutoffs[index_of_first_viable] > 2
+            ):
                 index_of_first_viable += 1
 
             x0 = faph_at_cutoffs[index_of_first_viable - 1]
@@ -133,7 +161,10 @@ def validate_nonstreaming(config, data_processor, model, test_set):
             x1 = faph_at_cutoffs[index_of_first_viable]
             y1 = recall_at_cutoffs[index_of_first_viable]
 
-            recall_at_2faph = (y0 * (x1 - 2.0) + y1 * (2.0 - x0)) / (x1 - x0)
+            if x1 <= 2.0 and abs(x1 - x0) > 1e-9:
+                recall_at_2faph = (y0 * (x1 - 2.0) + y1 * (2.0 - x0)) / (x1 - x0)
+            else:
+                recall_at_2faph = y1 if x1 <= 2.0 else 0.0
         else:
             # Lowest faph is already under 2, assume the recall is constant before this
             index_of_first_viable = 0
@@ -143,7 +174,7 @@ def validate_nonstreaming(config, data_processor, model, test_set):
         y_coordinates = [recall_at_2faph]
 
         for index in range(index_of_first_viable, len(recall_at_cutoffs)):
-            if faph_at_cutoffs[index] != x_coordinates[-1]:
+            if faph_at_cutoffs[index] <= 2.0 and faph_at_cutoffs[index] != x_coordinates[-1]:
                 # Only add a point if it is a new faph
                 # This ensures if a faph rate is repeated, we use the highest recall
                 x_coordinates.append(faph_at_cutoffs[index])
@@ -151,7 +182,9 @@ def validate_nonstreaming(config, data_processor, model, test_set):
 
         # Use trapezoid rule to estimate the area under the curve, then divide by 2.0 to get the average recall
         average_viable_recall = (
-            np.trapezoid(np.flip(y_coordinates), np.flip(x_coordinates)) / 2.0
+            float(np.trapezoid(np.flip(y_coordinates), np.flip(x_coordinates)) / 2.0)
+            if len(x_coordinates) >= 2
+            else 0.0
         )
 
         metrics["recall_at_no_faph"] = recall_at_no_faph
@@ -246,216 +279,246 @@ def train(model, config, data_processor):
     best_maximization_quantity = 0.0
     best_no_faph_cutoff = 1.0
 
-    for training_step in range(1, training_steps_max + 1):
-        training_steps_sum = 0
+    # Prefetch training batches on a background thread so CPU mmap reads overlap with GPU training
+    batch_queue = queue.Queue(maxsize=4)
+    stop_event = threading.Event()
+
+    def _step_params(step_idx):
+        steps_sum = 0
         for i in range(len(training_steps_list)):
-            training_steps_sum += training_steps_list[i]
-            if training_step <= training_steps_sum:
-                learning_rate = learning_rates_list[i]
-                mix_up_prob = mix_up_prob_list[i]
-                freq_mix_prob = freq_mix_prob_list[i]
-                time_mask_max_size = time_mask_max_size_list[i]
-                time_mask_count = time_mask_count_list[i]
-                freq_mask_max_size = freq_mask_max_size_list[i]
-                freq_mask_count = freq_mask_count_list[i]
-                positive_class_weight = positive_class_weight_list[i]
-                negative_class_weight = negative_class_weight_list[i]
-                break
-
-        model.optimizer.learning_rate.assign(learning_rate)
-
-        augmentation_policy = {
-            "mix_up_prob": mix_up_prob,
-            "freq_mix_prob": freq_mix_prob,
-            "time_mask_max_size": time_mask_max_size,
-            "time_mask_count": time_mask_count,
-            "freq_mask_max_size": freq_mask_max_size,
-            "freq_mask_count": freq_mask_count,
-        }
-
-        (
-            train_fingerprints,
-            train_ground_truth,
-            train_sample_weights,
-        ) = data_processor.get_data(
-            "training",
-            batch_size=config["batch_size"],
-            features_length=config["spectrogram_length"],
-            truncation_strategy="default",
-            augmentation_policy=augmentation_policy,
+            steps_sum += training_steps_list[i]
+            if step_idx <= steps_sum:
+                return (
+                    learning_rates_list[i],
+                    {
+                        "mix_up_prob": mix_up_prob_list[i],
+                        "freq_mix_prob": freq_mix_prob_list[i],
+                        "time_mask_max_size": time_mask_max_size_list[i],
+                        "time_mask_count": time_mask_count_list[i],
+                        "freq_mask_max_size": freq_mask_max_size_list[i],
+                        "freq_mask_count": freq_mask_count_list[i],
+                    },
+                    positive_class_weight_list[i],
+                    negative_class_weight_list[i],
+                )
+        return (
+            learning_rates_list[-1],
+            {
+                "mix_up_prob": mix_up_prob_list[-1],
+                "freq_mix_prob": freq_mix_prob_list[-1],
+                "time_mask_max_size": time_mask_max_size_list[-1],
+                "time_mask_count": time_mask_count_list[-1],
+                "freq_mask_max_size": freq_mask_max_size_list[-1],
+                "freq_mask_count": freq_mask_count_list[-1],
+            },
+            positive_class_weight_list[-1],
+            negative_class_weight_list[-1],
         )
 
-        train_ground_truth = train_ground_truth.reshape(-1, 1)
+    def _prefetch_worker():
+        try:
+            for step_idx in range(1, training_steps_max + 1):
+                if stop_event.is_set():
+                    break
+                lr, aug_policy, pos_w, neg_w = _step_params(step_idx)
+                fp, gt, sw = data_processor.get_data(
+                    "training",
+                    batch_size=config["batch_size"],
+                    features_length=config["spectrogram_length"],
+                    truncation_strategy="default",
+                    augmentation_policy=aug_policy,
+                )
+                gt = gt.reshape(-1, 1)
+                cw = np.where(gt.reshape(-1) > 0.5, pos_w, neg_w).astype(np.float32)
+                combined_w = sw.astype(np.float32).reshape(-1) * cw
+                while not stop_event.is_set():
+                    try:
+                        batch_queue.put((step_idx, lr, fp, gt, combined_w), timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:
+            batch_queue.put(exc)
 
-        class_weights = {0: negative_class_weight, 1: positive_class_weight}
-        combined_weights = train_sample_weights * np.vectorize(class_weights.get)(
-            train_ground_truth
-        )
+    worker = threading.Thread(target=_prefetch_worker, daemon=True)
+    worker.start()
 
-        result = model.train_on_batch(
-            train_fingerprints,
-            train_ground_truth,
-            sample_weight=combined_weights,
-        )
+    try:
+        for training_step in range(1, training_steps_max + 1):
+            item = batch_queue.get()
+            if isinstance(item, Exception):
+                raise item
+            _, learning_rate, train_fingerprints, train_ground_truth, combined_weights = item
 
-        # Print the running statistics in the current validation epoch
-        print(
-            "Validation Batch #{:d}: Accuracy = {:.3f}; Recall = {:.3f}; Precision = {:.3f}; Loss = {:.4f}; Mini-Batch #{:d}".format(
-                (training_step // config["eval_step_interval"] + 1),
-                result[1],
-                result[2],
-                result[3],
-                result[9],
-                (training_step % config["eval_step_interval"]),
-            ),
-            end="\r",
-        )
+            model.optimizer.learning_rate.assign(learning_rate)
 
-        is_last_step = training_step == training_steps_max
-        if (training_step % config["eval_step_interval"]) == 0 or is_last_step:
-            logging.info(
-                "Step #%d: rate %f, accuracy %.2f%%, recall %.2f%%, precision %.2f%%, cross entropy %f",
-                *(
-                    training_step,
-                    learning_rate,
-                    result[1] * 100,
-                    result[2] * 100,
-                    result[3] * 100,
+            result = model.train_on_batch(
+                train_fingerprints,
+                train_ground_truth,
+                sample_weight=combined_weights,
+            )
+
+            # Print the running statistics in the current validation epoch
+            print(
+                "Validation Batch #{:d}: Accuracy = {:.3f}; Recall = {:.3f}; Precision = {:.3f}; Loss = {:.4f}; Mini-Batch #{:d}".format(
+                    (training_step // config["eval_step_interval"] + 1),
+                    result[1],
+                    result[2],
+                    result[3],
                     result[9],
+                    (training_step % config["eval_step_interval"]),
                 ),
+                end="\r",
             )
 
-            with train_writer.as_default():
-                tf.summary.scalar("loss", result[9], step=training_step)
-                tf.summary.scalar("accuracy", result[1], step=training_step)
-                tf.summary.scalar("recall", result[2], step=training_step)
-                tf.summary.scalar("precision", result[3], step=training_step)
-                tf.summary.scalar("auc", result[8], step=training_step)
-                train_writer.flush()
+            is_last_step = training_step == training_steps_max
+            if (training_step % config["eval_step_interval"]) == 0 or is_last_step:
+                logging.info(
+                    "Step #%d: rate %f, accuracy %.2f%%, recall %.2f%%, precision %.2f%%, cross entropy %f",
+                    *(
+                        training_step,
+                        learning_rate,
+                        result[1] * 100,
+                        result[2] * 100,
+                        result[3] * 100,
+                        result[9],
+                    ),
+                )
 
-            model.save_weights(
-                os.path.join(config["train_dir"], "last_weights.weights.h5")
-            )
+                with train_writer.as_default():
+                    tf.summary.scalar("loss", result[9], step=training_step)
+                    tf.summary.scalar("accuracy", result[1], step=training_step)
+                    tf.summary.scalar("recall", result[2], step=training_step)
+                    tf.summary.scalar("precision", result[3], step=training_step)
+                    tf.summary.scalar("auc", result[8], step=training_step)
+                    train_writer.flush()
 
-            nonstreaming_metrics = validate_nonstreaming(
-                config, data_processor, model, "validation"
-            )
-            model.reset_metrics()  # reset metrics for next validation epoch of training
-            logging.info(
-                "Step %d (nonstreaming): Validation: recall at no faph = %.3f with cutoff %.2f, accuracy = %.2f%%, recall = %.2f%%, precision = %.2f%%, ambient false positives = %d, estimated false positives per hour = %.5f, loss = %.5f, auc = %.5f, average viable recall = %.9f",
-                *(
-                    training_step,
-                    nonstreaming_metrics["recall_at_no_faph"] * 100,
-                    nonstreaming_metrics["cutoff_for_no_faph"],
-                    nonstreaming_metrics["accuracy"] * 100,
-                    nonstreaming_metrics["recall"] * 100,
-                    nonstreaming_metrics["precision"] * 100,
-                    nonstreaming_metrics["ambient_false_positives"],
-                    nonstreaming_metrics["ambient_false_positives_per_hour"],
-                    nonstreaming_metrics["loss"],
-                    nonstreaming_metrics["auc"],
-                    nonstreaming_metrics["average_viable_recall"],
-                ),
-            )
+                model.save_weights(
+                    os.path.join(config["train_dir"], "last_weights.weights.h5")
+                )
 
-            with validation_writer.as_default():
-                tf.summary.scalar(
-                    "loss", nonstreaming_metrics["loss"], step=training_step
+                nonstreaming_metrics = validate_nonstreaming(
+                    config, data_processor, model, "validation"
                 )
-                tf.summary.scalar(
-                    "accuracy", nonstreaming_metrics["accuracy"], step=training_step
+                model.reset_metrics()  # reset metrics for next validation epoch of training
+                logging.info(
+                    "Step %d (nonstreaming): Validation: recall at no faph = %.3f with cutoff %.2f, accuracy = %.2f%%, recall = %.2f%%, precision = %.2f%%, ambient false positives = %d, estimated false positives per hour = %.5f, loss = %.5f, auc = %.5f, average viable recall = %.9f",
+                    *(
+                        training_step,
+                        nonstreaming_metrics["recall_at_no_faph"] * 100,
+                        nonstreaming_metrics["cutoff_for_no_faph"],
+                        nonstreaming_metrics["accuracy"] * 100,
+                        nonstreaming_metrics["recall"] * 100,
+                        nonstreaming_metrics["precision"] * 100,
+                        nonstreaming_metrics["ambient_false_positives"],
+                        nonstreaming_metrics["ambient_false_positives_per_hour"],
+                        nonstreaming_metrics["loss"],
+                        nonstreaming_metrics["auc"],
+                        nonstreaming_metrics["average_viable_recall"],
+                    ),
                 )
-                tf.summary.scalar(
-                    "recall", nonstreaming_metrics["recall"], step=training_step
-                )
-                tf.summary.scalar(
-                    "precision", nonstreaming_metrics["precision"], step=training_step
-                )
-                tf.summary.scalar(
-                    "recall_at_no_faph",
-                    nonstreaming_metrics["recall_at_no_faph"],
-                    step=training_step,
-                )
-                tf.summary.scalar(
-                    "auc",
-                    nonstreaming_metrics["auc"],
-                    step=training_step,
-                )
-                tf.summary.scalar(
-                    "average_viable_recall",
-                    nonstreaming_metrics["average_viable_recall"],
-                    step=training_step,
-                )
-                validation_writer.flush()
 
-            os.makedirs(os.path.join(config["train_dir"], "train"), exist_ok=True)
+                with validation_writer.as_default():
+                    tf.summary.scalar(
+                        "loss", nonstreaming_metrics["loss"], step=training_step
+                    )
+                    tf.summary.scalar(
+                        "accuracy", nonstreaming_metrics["accuracy"], step=training_step
+                    )
+                    tf.summary.scalar(
+                        "recall", nonstreaming_metrics["recall"], step=training_step
+                    )
+                    tf.summary.scalar(
+                        "precision", nonstreaming_metrics["precision"], step=training_step
+                    )
+                    tf.summary.scalar(
+                        "recall_at_no_faph",
+                        nonstreaming_metrics["recall_at_no_faph"],
+                        step=training_step,
+                    )
+                    tf.summary.scalar(
+                        "auc",
+                        nonstreaming_metrics["auc"],
+                        step=training_step,
+                    )
+                    tf.summary.scalar(
+                        "average_viable_recall",
+                        nonstreaming_metrics["average_viable_recall"],
+                        step=training_step,
+                    )
+                    validation_writer.flush()
 
-            model.save_weights(
-                os.path.join(
-                    config["train_dir"],
-                    "train",
-                    f"{int(best_minimization_quantity * 10000)}_weights_{training_step}.weights.h5",
-                )
-            )
+                os.makedirs(os.path.join(config["train_dir"], "train"), exist_ok=True)
 
-            current_minimization_quantity = 0.0
-            if config["minimization_metric"] is not None:
-                current_minimization_quantity = nonstreaming_metrics[
-                    config["minimization_metric"]
-                ]
-            current_maximization_quantity = nonstreaming_metrics[
-                config["maximization_metric"]
-            ]
-            current_no_faph_cutoff = nonstreaming_metrics["cutoff_for_no_faph"]
-
-            # Save model weights if this is a new best model
-            if (
-                (
-                    (
-                        current_minimization_quantity <= config["target_minimization"]
-                    )  # achieved target false positive rate
-                    and (
-                        (
-                            current_maximization_quantity > best_maximization_quantity
-                        )  # either accuracy improved
-                        or (
-                            best_minimization_quantity > config["target_minimization"]
-                        )  # or this is the first time we met the target
+                model.save_weights(
+                    os.path.join(
+                        config["train_dir"],
+                        "train",
+                        f"{int(best_minimization_quantity * 10000)}_weights_{training_step}.weights.h5",
                     )
                 )
-                or (
-                    (
-                        current_minimization_quantity > config["target_minimization"]
-                    )  # we haven't achieved our target
-                    and (
-                        current_minimization_quantity < best_minimization_quantity
-                    )  # but we have decreased since the previous best
-                )
-                or (
-                    (
-                        current_minimization_quantity == best_minimization_quantity
-                    )  # we tied a previous best
-                    and (
-                        current_maximization_quantity > best_maximization_quantity
-                    )  # and we increased our accuracy
-                )
-            ):
-                best_minimization_quantity = current_minimization_quantity
-                best_maximization_quantity = current_maximization_quantity
-                best_no_faph_cutoff = current_no_faph_cutoff
 
-                # overwrite the best model weights
-                model.save_weights(
-                    os.path.join(config["train_dir"], "best_weights.weights.h5")
-                )
-                checkpoint.save(file_prefix=checkpoint_prefix)
+                current_minimization_quantity = 0.0
+                if config["minimization_metric"] is not None:
+                    current_minimization_quantity = nonstreaming_metrics[
+                        config["minimization_metric"]
+                    ]
+                current_maximization_quantity = nonstreaming_metrics[
+                    config["maximization_metric"]
+                ]
+                current_no_faph_cutoff = nonstreaming_metrics["cutoff_for_no_faph"]
 
-            logging.info(
-                "So far the best minimization quantity is %.3f with best maximization quantity of %.5f%%; no faph cutoff is %.2f",
-                best_minimization_quantity,
-                (best_maximization_quantity * 100),
-                best_no_faph_cutoff,
-            )
+                # Save model weights if this is a new best model
+                if (
+                    (
+                        (
+                            current_minimization_quantity <= config["target_minimization"]
+                        )  # achieved target false positive rate
+                        and (
+                            (
+                                current_maximization_quantity > best_maximization_quantity
+                            )  # either accuracy improved
+                            or (
+                                best_minimization_quantity > config["target_minimization"]
+                            )  # or this is the first time we met the target
+                        )
+                    )
+                    or (
+                        (
+                            current_minimization_quantity > config["target_minimization"]
+                        )  # we haven't achieved our target
+                        and (
+                            current_minimization_quantity < best_minimization_quantity
+                        )  # but we have decreased since the previous best
+                    )
+                    or (
+                        (
+                            current_minimization_quantity == best_minimization_quantity
+                        )  # we tied a previous best
+                        and (
+                            current_maximization_quantity > best_maximization_quantity
+                        )  # and we increased our accuracy
+                    )
+                ):
+                    best_minimization_quantity = current_minimization_quantity
+                    best_maximization_quantity = current_maximization_quantity
+                    best_no_faph_cutoff = current_no_faph_cutoff
+
+                    # overwrite the best model weights
+                    model.save_weights(
+                        os.path.join(config["train_dir"], "best_weights.weights.h5")
+                    )
+                    checkpoint.save(file_prefix=checkpoint_prefix)
+
+                logging.info(
+                    "So far the best minimization quantity is %.3f with best maximization quantity of %.5f%%; no faph cutoff is %.2f",
+                    best_minimization_quantity,
+                    (best_maximization_quantity * 100),
+                    best_no_faph_cutoff,
+                )
+    finally:
+        stop_event.set()
+        worker.join(timeout=5.0)
 
     # Save checkpoint after training
     checkpoint.save(file_prefix=checkpoint_prefix)
